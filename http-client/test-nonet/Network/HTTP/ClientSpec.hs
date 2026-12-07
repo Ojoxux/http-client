@@ -180,6 +180,36 @@ getChunkedResponse port' man = flip httpLbs man "http://localhost"
 
 spec :: Spec
 spec = describe "Client" $ do
+    describe "managerSetRedirectHeaderFilter" $ do
+        let first = parseRequest_ "http://start.test/"
+                :: Request
+            settings = managerSetProxy noProxy defaultManagerSettings
+                { managerModifyRequest = \r -> return $
+                    if path r == "/moved" then r { host = "next.test" } else r
+                , managerRawConnection = return $ \_ target _ -> do
+                    let reply = if target == "start.test"
+                            then "HTTP/1.1 302 Found\r\nLocation: /moved\r\n"
+                            else "HTTP/1.1 200 OK\r\n"
+                    (conn, _, _) <- Internal.dummyConnection
+                        [reply <> "Connection: close\r\nContent-Length: 0\r\n\r\n"]
+                    return conn
+                }
+            dropOnChange ctx name = name == "X-Preference" &&
+                any ((/= host (redirectNextRequest ctx)) . host) (redirectPreviousRequests ctx)
+            headers = [("X-Preference", "compact")]
+        it "filters after the effective Manager modifies the destination, using the starting Manager's policy" $ do
+            defaultMan <- newManager settings
+            filterMan <- newManager (managerSetRedirectHeaderFilter dropOnChange settings)
+            let req = first { requestHeaders = headers, Internal.requestManagerOverride = Just filterMan }
+            res <- httpLbs req defaultMan
+            lookup "X-Preference" (requestHeaders (getOriginalRequest res)) `shouldBe` Nothing
+            withResponseHistory req defaultMan $ \hr -> do
+                requestHeaders (hrFinalRequest hr) `shouldBe` []
+                map (requestHeaders . fst) (hrRedirects hr) `shouldBe` [headers]
+            fresh <- httpLbs ((getOriginalRequest res) { requestHeaders = headers }) filterMan
+            requestHeaders (getOriginalRequest fresh) `shouldBe` headers
+            unchanged <- httpLbs (first { requestHeaders = headers }) defaultMan
+            requestHeaders (getOriginalRequest unchanged) `shouldBe` headers
     describe "fails on empty hostnames #40" $ do
         let test url = it url $ do
                 req <- parseUrlThrow url

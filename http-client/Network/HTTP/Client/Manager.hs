@@ -89,6 +89,7 @@ defaultManagerSettings = ManagerSettings
          in handle wrapper
     , managerIdleConnectionCount = 512
     , managerModifyRequest = return
+    , managerRedirectHeaderFilter = Nothing
     , managerModifyResponse = return
     , managerProxyInsecure = defaultProxy
     , managerProxySecure = defaultProxy
@@ -128,6 +129,7 @@ newManager ms = do
             , mRetryableException = managerRetryableException ms
             , mWrapException = managerWrapException ms
             , mModifyRequest = managerModifyRequest ms
+            , mRedirectHeaderFilter = managerRedirectHeaderFilter ms
             , mModifyResponse = managerModifyResponse ms
             , mSetProxy = \req ->
                 if secure req

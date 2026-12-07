@@ -32,6 +32,7 @@ module Network.HTTP.Client.Types
     , HasHttpManager (..)
     , ConnsMap (..)
     , ManagerSettings (..)
+    , RedirectContext (..)
     , NonEmptyList (..)
     , ConnHost (..)
     , ConnKey (..)
@@ -51,6 +52,7 @@ import qualified Data.ByteString as S
 import qualified Data.ByteString.Lazy as L
 import Blaze.ByteString.Builder (Builder, fromLazyByteString, fromByteString, toLazyByteString)
 import Data.Int (Int64)
+import Data.List.NonEmpty (NonEmpty)
 import Data.Foldable (Foldable)
 import Data.Monoid (Monoid(..))
 import Data.Semigroup (Semigroup(..))
@@ -743,6 +745,12 @@ newtype ResponseClose = ResponseClose { runResponseClose :: IO () }
 instance Show ResponseClose where
     show _ = "ResponseClose"
 
+-- | Prepared requests before cookie-jar insertion, most recent previous hop first.
+data RedirectContext = RedirectContext
+    { redirectPreviousRequests :: NonEmpty Request
+    , redirectNextRequest :: Request
+    }
+
 -- | Settings for a @Manager@. Please use the 'defaultManagerSettings' function and then modify
 -- individual settings. For more information, see <http://www.yesodweb.com/book/settings-types>.
 --
@@ -806,6 +814,8 @@ data ManagerSettings = ManagerSettings
     -- Default: no modification
     --
     -- Since 0.4.4
+    , managerRedirectHeaderFilter :: Maybe (RedirectContext -> HeaderName -> Bool)
+    -- ^ Optional filter applied after request modification and before cookie selection.
     , managerModifyResponse :: Response BodyReader -> IO (Response BodyReader)
     -- ^ Perform the given modification to a @Response@ after receiving it.
     --
@@ -859,6 +869,7 @@ data Manager = Manager
     , mRetryableException :: SomeException -> Bool
     , mWrapException :: forall a. Request -> IO a -> IO a
     , mModifyRequest :: Request -> IO Request
+    , mRedirectHeaderFilter :: Maybe (RedirectContext -> HeaderName -> Bool)
     , mSetProxy :: Request -> Request
     , mModifyResponse :: Response BodyReader -> IO (Response BodyReader)
     -- ^ See 'managerProxy'

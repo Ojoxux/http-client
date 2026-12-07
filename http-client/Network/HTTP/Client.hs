@@ -107,6 +107,10 @@ module Network.HTTP.Client
     , managerWrapException
     , managerIdleConnectionCount
     , managerModifyRequest
+    , managerSetRedirectHeaderFilter
+    , RedirectContext
+    , redirectPreviousRequests
+    , redirectNextRequest
     , managerModifyResponse
       -- *** Manager proxy settings
     , managerSetProxy
@@ -227,7 +231,7 @@ import Data.IORef (newIORef, writeIORef, readIORef, modifyIORef)
 import qualified Data.ByteString.Lazy as L
 import Data.Foldable (Foldable)
 import Data.Traversable (Traversable)
-import Network.HTTP.Types (statusCode)
+import Network.HTTP.Types (HeaderName, statusCode)
 import GHC.Generics (Generic)
 import Data.Typeable (Typeable)
 import Control.Exception (bracket, catch, handle, throwIO)
@@ -261,16 +265,20 @@ responseOpenHistory :: Request -> Manager -> IO (HistoriedResponse BodyReader)
 responseOpenHistory reqOrig man0 = handle (throwIO . toHttpException reqOrig) $ do
     reqRef <- newIORef reqOrig
     historyRef <- newIORef id
-    let go req0 = do
+    send <- newRedirectSender man0 reqOrig
+    let recorded legacy prepared = case redirectFilterFor man0 reqOrig of
+            Nothing -> legacy
+            Just _ -> prepared
+        go req0 = do
             (man, req) <- getModifiedRequestManager man0 req0
-            (req', res') <- httpRaw' req man
+            (source, req', res') <- send req man
             let res = res'
                     { responseBody = handle (throwIO . toHttpException req0)
                                             (responseBody res')
                     }
             case getRedirectedRequest
                     req
-                    req'
+                    source
                     (responseHeaders res)
                     (responseCookieJar res)
                     (statusCode $ responseStatus res) of
@@ -279,14 +287,14 @@ responseOpenHistory reqOrig man0 = handle (throwIO . toHttpException reqOrig) $ 
                     writeIORef reqRef req''
                     body <- brReadSome (responseBody res) 1024
                         `catch` handleClosedRead
-                    modifyIORef historyRef (. ((req, res { responseBody = body }):))
+                    modifyIORef historyRef (. ((recorded req source, res { responseBody = body }):))
                     return (res, req'', True)
-    (_, res) <- httpRedirect' (redirectCount reqOrig) go reqOrig
+    (sent, res) <- httpRedirect' (redirectCount reqOrig) go reqOrig
     reqFinal <- readIORef reqRef
     history <- readIORef historyRef
     return HistoriedResponse
         { hrRedirects = history []
-        , hrFinalRequest = reqFinal
+        , hrFinalRequest = recorded reqFinal sent
         , hrFinalResponse = res
         }
 
@@ -302,6 +310,14 @@ withResponseHistory :: Request
 withResponseHistory req man = bracket
     (responseOpenHistory req man)
     (responseClose . hrFinalResponse)
+
+-- | Set the per-redirect header filter for chains started with this Manager.
+-- A true result drops all occurrences of that header from the next prepared
+-- request. The first send and transport retries skip the filter. Cookie-jar
+-- headers are selected afresh for every destination. Each top-level call
+-- starts with empty history. The default settings leave filtering disabled.
+managerSetRedirectHeaderFilter :: (RedirectContext -> HeaderName -> Bool) -> ManagerSettings -> ManagerSettings
+managerSetRedirectHeaderFilter f settings = settings { managerRedirectHeaderFilter = Just f }
 
 -- | Set the proxy override value, only for HTTP (insecure) connections.
 --

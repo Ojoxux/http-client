@@ -8,6 +8,8 @@ module Network.HTTP.Client.Core
     , httpRaw'
     , requestAction
     , getModifiedRequestManager
+    , newRedirectSender
+    , redirectFilterFor
     , responseOpen
     , responseClose
     , httpRedirect
@@ -25,6 +27,7 @@ import Network.HTTP.Client.Request
 import Network.HTTP.Client.Response
 import Network.HTTP.Client.Cookies
 import Data.Maybe (fromMaybe, isJust)
+import Data.List.NonEmpty (NonEmpty(..))
 import Data.Time
 import Data.IORef
 import Control.Exception
@@ -90,8 +93,10 @@ httpRaw'
      :: Request
      -> Manager
      -> IO (Request, Response BodyReader)
-httpRaw' req0 m = do
-    let req' = mSetProxy m req0
+httpRaw' req0 m = sendPrepared (mSetProxy m req0) m
+
+sendPrepared :: Request -> Manager -> IO (Request, Response BodyReader)
+sendPrepared req' m = do
     (req, cookie_jar') <- case cookieJar req' of
         Just cj -> do
             now <- getCurrentTime
@@ -104,6 +109,30 @@ httpRaw' req0 m = do
             let (cookie_jar, _) = updateCookieJar res req now' cookie_jar'
             return (req, res {responseCookieJar = cookie_jar})
         Nothing -> return (req, res)
+
+redirectFilterFor :: Manager -> Request -> Maybe (RedirectContext -> HeaderName -> Bool)
+redirectFilterFor manager req = mRedirectHeaderFilter (fromMaybe manager (requestManagerOverride req))
+
+-- Allocate one sender per redirect loop. Its first result is the request
+-- from which to derive Location, its second is the request actually sent.
+newRedirectSender :: Manager -> Request -> IO (Request -> Manager -> IO (Request, Request, Response BodyReader))
+newRedirectSender owner first = case redirectFilterFor owner first of
+    Nothing -> return $ \req manager -> do
+        (sent, res) <- httpRaw' req manager
+        return (sent, sent, res)
+    Just dropHeader -> do
+        previous <- newIORef []
+        return $ \req manager -> do
+            history <- readIORef previous
+            let next = mSetProxy manager req
+                prepared = case history of
+                    [] -> next
+                    h:hs ->
+                        let dropName = dropHeader (RedirectContext (h :| hs) next)
+                        in next { requestHeaders = filter (not . dropName . fst) (requestHeaders next) }
+            (sent, res) <- sendPrepared prepared manager
+            writeIORef previous (prepared : history)
+            return (prepared, sent, res)
 
 makeRequest
     :: Request
@@ -234,7 +263,8 @@ responseOpen inputReq manager' = do
     BadHeaders reason -> throwHttp $ InvalidRequestHeader reason
   (manager, req0) <- getModifiedRequestManager manager' inputReq
   wrapExc req0 $ mWrapException manager req0 $ do
-    (req, res) <- go manager (redirectCount req0) req0
+    send <- newRedirectSender manager req0
+    (req, res) <- go send manager (redirectCount req0) req0
     checkResponse req req res
     mModifyResponse manager res
         { responseBody = wrapExc req0 (responseBody res)
@@ -243,14 +273,14 @@ responseOpen inputReq manager' = do
     wrapExc :: Request -> IO a -> IO a
     wrapExc req0 = handle $ throwIO . toHttpException req0
 
-    go manager0 count req' = httpRedirect'
+    go send manager0 count req' = httpRedirect'
       count
       (\req -> do
         (manager, modReq) <- getModifiedRequestManager manager0 req
-        (req'', res) <- httpRaw' modReq manager
+        (source, req'', res) <- send modReq manager
         let mreq = if redirectCount modReq == 0
               then Nothing
-              else getRedirectedRequest req' req'' (responseHeaders res) (responseCookieJar res) (statusCode (responseStatus res))
+              else getRedirectedRequest req' source (responseHeaders res) (responseCookieJar res) (statusCode (responseStatus res))
         return (res, fromMaybe req'' mreq, isJust mreq))
       req'
 
